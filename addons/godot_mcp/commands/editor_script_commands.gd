@@ -41,6 +41,7 @@ signal execution_completed
 var result = null
 var _output_array = []
 var _error_message = ""
+var _completed = false
 var _parent
 
 # Custom print function that stores output in the array
@@ -77,6 +78,8 @@ func _execute_code():
 	# USER CODE START
 {user_code}
 	# USER CODE END
+	# Marker reached only if the user code ran to completion without a runtime error
+	_completed = true
 	return OK
 """
 	
@@ -135,47 +138,110 @@ func _on_script_execution_completed(script_node: Node, client_id: int, command_i
 	var execution_result = script_node.get("result")
 	var output = script_node._output_array
 	var error_message = script_node._error_message
-	
+	var completed = script_node.get("_completed")
+
+	# If the user code never reached the completion marker, it was aborted partway
+	# through — almost always a GDScript runtime error (null instance access,
+	# invalid index, type mismatch, etc.). Surface that instead of a silent success.
+	if error_message.is_empty() and not completed:
+		error_message = "Script did not run to completion — likely a runtime error (e.g. accessing a null instance, invalid index, or wrong node path). Check the Godot editor Output/Debugger panel for the exact error."
+
 	# Clean up
 	remove_child(script_node)
 	script_node.queue_free()
 	
-	# Build the response
+	# On error, report it through the error channel so the client actually sees it
+	# (a success response with an "error" field is silently ignored downstream).
+	if not error_message.is_empty():
+		# Preserve any output the script produced before it failed.
+		if output is Array and not output.is_empty():
+			error_message += "\nPartial output before failure:\n" + "\n".join(output)
+		return _send_error(client_id, error_message, command_id)
+
+	# Build the success response
 	var result_data = {
-		"success": error_message.is_empty(),
+		"success": true,
 		"output": output
 	}
 
-	print("result_data: ", result_data)
-	
-	if not error_message.is_empty():
-		result_data["error"] = error_message
-	elif execution_result != null:
+	if execution_result != null:
 		result_data["result"] = execution_result
-	
+
 	_send_success(client_id, result_data, command_id)
 
-# Replace print() calls with custom_print() in the user code
+# Replace print() calls with custom_print() in the user code.
+# A simple regex can't handle arguments that themselves contain parentheses
+# (e.g. print("x=", str(2 + 2)) or print(node.get_class())), so we scan the
+# source manually, tracking paren depth and string literals to find the call's
+# real closing parenthesis.
 func _replace_print_calls(code: String) -> String:
-	var regex = RegEx.new()
-	# Match print statements with any content inside the parentheses
-	regex.compile("print\\s*\\(([^\\)]+)\\)")
-	
-	var result = regex.search_all(code)
-	var modified_code = code
-	
-	# Process matches in reverse order to avoid issues with changing string length
-	for i in range(result.size() - 1, -1, -1):
-		var match_obj = result[i]
-		var full_match = match_obj.get_string()
-		var arg_content = match_obj.get_string(1)
-		
-		# Create an array with all arguments
-		var replacement = "custom_print([" + arg_content + "])"
-		
-		var start = match_obj.get_start()
-		var end = match_obj.get_end()
-		
-		modified_code = modified_code.substr(0, start) + replacement + modified_code.substr(end)
-	
-	return modified_code
+	var result = ""
+	var i = 0
+	var n = code.length()
+	while i < n:
+		if _is_print_call_at(code, i):
+			# Skip whitespace between "print" and "("
+			var open_paren = i + 5
+			while open_paren < n and (code[open_paren] == " " or code[open_paren] == "\t"):
+				open_paren += 1
+			var close_paren = _find_matching_paren(code, open_paren)
+			if close_paren != -1:
+				var args = code.substr(open_paren + 1, close_paren - open_paren - 1)
+				result += "custom_print([" + args + "])"
+				i = close_paren + 1
+				continue
+		result += code[i]
+		i += 1
+	return result
+
+# Returns true if a standalone `print` call token starts at index i.
+# Guards against matching identifiers like myprint(), node.print() or print_debug().
+func _is_print_call_at(code: String, i: int) -> bool:
+	if i + 5 > code.length():
+		return false
+	if code.substr(i, 5) != "print":
+		return false
+	# The character before must be a boundary (not part of an identifier / not a member access)
+	if i > 0 and _is_identifier_char(code[i - 1]):
+		return false
+	if i > 0 and code[i - 1] == ".":
+		return false
+	# Find the next non-whitespace char; it must be "(" and the char right after
+	# "print" must not continue an identifier (catches printraw/printt/print_debug).
+	var j = i + 5
+	if j < code.length() and _is_identifier_char(code[j]):
+		return false
+	while j < code.length() and (code[j] == " " or code[j] == "\t"):
+		j += 1
+	return j < code.length() and code[j] == "("
+
+func _is_identifier_char(c: String) -> bool:
+	return (c >= "a" and c <= "z") or (c >= "A" and c <= "Z") or (c >= "0" and c <= "9") or c == "_"
+
+# Given the index of an opening "(", return the index of its matching ")",
+# accounting for nested parentheses and string literals. Returns -1 if unbalanced.
+func _find_matching_paren(code: String, open_index: int) -> int:
+	var depth = 0
+	var i = open_index
+	var n = code.length()
+	var in_string = false
+	var string_char = ""
+	while i < n:
+		var c = code[i]
+		if in_string:
+			if c == "\\":
+				i += 2  # skip escaped char
+				continue
+			if c == string_char:
+				in_string = false
+		elif c == "\"" or c == "'":
+			in_string = true
+			string_char = c
+		elif c == "(":
+			depth += 1
+		elif c == ")":
+			depth -= 1
+			if depth == 0:
+				return i
+		i += 1
+	return -1
